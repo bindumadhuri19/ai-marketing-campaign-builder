@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-**Objective**: Build a portfolio-ready Streamlit application that demonstrates Marketing Operations expertise and AI integration skills for the Sky Society interview.
+**Objective**: Build a portfolio-ready Streamlit application that demonstrates Marketing Operations expertise and AI integration skills.
 
 **Core Value Proposition**: Combines AI-powered campaign content generation with automated QA checks to streamline marketing campaign creation while ensuring quality and compliance.
 

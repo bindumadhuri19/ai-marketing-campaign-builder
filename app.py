@@ -1,399 +1,337 @@
 """
 AI Marketing Campaign Builder & QA System
-A Streamlit application for generating and validating marketing campaigns.
+
+Turns a real campaign brief into ONE email (3 subject options, preview text,
+body, CTA) with deterministic QA checks and human approval.
+
+Scope note: this project creates and reviews campaign *messages*. It does not
+check contact lists, duplicates, suppression, or UTM dashboards -- that is a
+separate data-integrity project. The HubSpot export is a draft payload for
+review/import only; this app never sends email and never connects to HubSpot.
 """
 
-import streamlit as st
+import html
 import os
+from datetime import date
+
+import streamlit as st
 from dotenv import load_dotenv
-from utils.constants import CHANNELS, DEMO_CAMPAIGNS, SEVERITY_OK, SEVERITY_WARNING, SEVERITY_ERROR
-from utils.export import format_campaign_text, format_qa_report, format_campaign_json_pretty
+
 from services.ai_service import get_ai_service
 from services.qa_engine import get_qa_engine
 from services.storage import get_storage
-
-# Load environment variables
-load_dotenv()
-
-# Page configuration
-st.set_page_config(
-    page_title="AI Campaign Builder",
-    page_icon="📧",
-    layout="wide",
-    initial_sidebar_state="expanded"
+from utils.brief import DEFAULT_BRIEF, add_comment, render_preview, snapshot_version
+from utils.constants import CHANNELS, SEVERITY_ERROR, SEVERITY_OK, SEVERITY_WARNING, TONES
+from utils.export import (
+    format_campaign_json_pretty, format_campaign_text, format_hubspot_payload,
+    format_qa_report,
 )
 
-# Initialize session state
-if "current_campaign" not in st.session_state:
-    st.session_state.current_campaign = None
-if "qa_results" not in st.session_state:
-    st.session_state.qa_results = None
+load_dotenv()
+
+st.set_page_config(page_title="AI Campaign Builder", page_icon="📧",
+                   layout="wide", initial_sidebar_state="expanded")
+
+# White / baby-pink theme, black text.
+st.markdown(
+    """
+    <style>
+      .stApp { background: #ffffff; color: #111111; }
+      section[data-testid="stSidebar"] { background: #fff0f5; }
+      h1, h2, h3, p, label, .stMarkdown { color: #111111 !important; }
+      .stButton > button[kind="primary"] {
+        background: #f8bbd0; color: #111111; border: 1px solid #111111; }
+      .email-preview {
+        background: #ffffff; border: 1px solid #f3a8c0; border-radius: 12px;
+        padding: 18px; color: #111111; white-space: pre-wrap;
+        font-family: Arial, sans-serif; line-height: 1.5; }
+      .email-preview .subject { font-weight: bold; font-size: 1.05rem; }
+      .email-preview .preview { color: #444444; font-size: 0.9rem; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+for key, default in [("current_campaign", None), ("qa_results", None),
+                     ("campaign_inputs", None)]:
+    if key not in st.session_state:
+        st.session_state[key] = default
 if "demo_mode" not in st.session_state:
-    demo_mode_env = os.getenv("DEMO_MODE", "false").lower()
-    st.session_state.demo_mode = demo_mode_env == "true"
+    st.session_state.demo_mode = os.getenv("DEMO_MODE", "false").lower() == "true"
+
+
+def rerun_qa():
+    campaign = st.session_state.current_campaign
+    if campaign:
+        st.session_state.qa_results = get_qa_engine().run_qa_checks(campaign)
+
+
+def sidebar():
+    with st.sidebar:
+        st.header("📁 Saved Campaigns")
+        saved = get_storage().load_all_campaigns()
+        if not saved:
+            st.info("No saved campaigns yet")
+            return
+        st.write(f"Total: {len(saved)} campaigns")
+        status_filter = st.selectbox("Filter by status",
+                                     ["All", "approved", "draft", "rejected"])
+        shown = [c for c in saved
+                 if status_filter == "All" or c.get("status") == status_filter]
+        st.divider()
+        for camp in shown[:10]:
+            label = f"{camp.get('channel', 'Unknown')} - {camp.get('campaign_id', 'N/A')}"
+            with st.expander(label):
+                st.write(f"**Status:** {camp.get('status', 'unknown')}")
+                st.write(f"**Goal:** {camp.get('goal', 'N/A')}")
+                st.write(f"**Created:** {str(camp.get('created_at', 'N/A'))[:10]}")
+                if st.button("Load Campaign", key=f"load_{camp.get('campaign_id')}"):
+                    st.session_state.current_campaign = camp
+                    rerun_qa()
+                    st.rerun()
+
+
+def brief_form():
+    st.header("1 · Campaign Brief")
+    st.caption("One brief in, one email out. In demo mode the email is "
+               "generated from what you enter here — not a fixed sample.")
+    d = DEFAULT_BRIEF
+    with st.form("campaign_form"):
+        channel = st.radio("Channel", list(CHANNELS.keys()), horizontal=True)
+        col1, col2 = st.columns(2)
+        with col1:
+            goal = st.text_input("Campaign goal *", value=d["goal"])
+            audience_segment = st.text_input("Audience segment *",
+                                             value=d["audience_segment"])
+            pain_point = st.text_area("Pain point *", value=d["pain_point"], height=70)
+            offer = st.text_area("Offer *", value=d["offer"], height=70)
+            proof_point = st.text_area("Proof point", value=d["proof_point"], height=70)
+            exclusions = st.text_input("Exclusions (who should NOT get this)",
+                                       value=d["exclusions"])
+        with col2:
+            tone = st.selectbox("Tone", TONES, index=0)
+            sender_name = st.text_input("Sender name", value=d["sender_name"])
+            sender_role = st.text_input("Sender role", value=d["sender_role"])
+            cta = st.text_input("Call-to-action (CTA) *", value=d["cta"])
+            landing_page = st.text_input("Landing page URL *", value=d["landing_page"])
+            send_date = st.date_input("Planned send date", value=date.today())
+        col3, col4 = st.columns(2)
+        with col3:
+            brand_do = st.text_input("Brand voice — do", value=d["brand_do"])
+            personalization_tokens = st.text_input(
+                "Personalization tokens (name|fallback)",
+                value=d["personalization_tokens"],
+                help="Example: first_name|there, company|your team")
+        with col4:
+            brand_dont = st.text_input("Brand voice — don't", value=d["brand_dont"])
+            custom_message = st.text_input("Additional context (optional)", value="")
+        submitted = st.form_submit_button("Generate Campaign", type="primary")
+
+    if not submitted:
+        return
+    required = [goal, audience_segment, pain_point, offer, cta, landing_page]
+    if not all(v.strip() for v in required):
+        st.error("Please fill in goal, audience segment, pain point, offer, "
+                 "CTA, and landing page URL.")
+        return
+    brief = {
+        "goal": goal, "audience_segment": audience_segment,
+        "pain_point": pain_point, "offer": offer, "proof_point": proof_point,
+        "tone": tone, "sender_name": sender_name, "sender_role": sender_role,
+        "cta": cta, "landing_page": landing_page,
+        "send_date": send_date.isoformat(), "exclusions": exclusions,
+        "brand_do": brand_do, "brand_dont": brand_dont,
+        "personalization_tokens": personalization_tokens,
+        "custom_message": custom_message,
+    }
+    st.session_state.campaign_inputs = {"channel": channel, "brief": brief}
+    with st.spinner("Strategist → Content Creator → QA Reviewer…"):
+        st.session_state.current_campaign = get_ai_service().generate_campaign(
+            channel=channel, brief=brief)
+    rerun_qa()
+
+
+def email_preview(campaign, width_px):
+    subject = render_preview(campaign.get("subject") or "")
+    preview = render_preview(campaign.get("preview_text") or "")
+    body = render_preview(campaign.get("body") or "")
+    sender = (campaign.get("brief") or {}).get("sender_name", "")
+    st.markdown(
+        f'<div class="email-preview" style="max-width:{width_px}px">'
+        f'<div>From: {html.escape(sender)}</div>'
+        f'<div class="subject">{html.escape(subject)}</div>'
+        f'<div class="preview">{html.escape(preview)}</div><hr>'
+        f'{html.escape(body)}</div>',
+        unsafe_allow_html=True)
+
+
+def show_campaign():
+    campaign = st.session_state.current_campaign
+    if not campaign:
+        return
+    st.success("✓ Campaign generated from your brief")
+    if campaign.get("demo_mode"):
+        st.warning("Demo mode: generated from your brief with deterministic "
+                   "templates. Add ANTHROPIC_API_KEY for Claude generation.")
+    if campaign.get("error"):
+        st.error(f"API error (brief-driven demo fallback used): {campaign['error']}")
+
+    st.header("2 · AI Stages")
+    stages = campaign.get("ai_stages", {})
+    with st.expander("Stage 1: Strategist — audience/message fit"):
+        st.write(stages.get("strategy", {}).get("full_strategy", "N/A"))
+    with st.expander("Stage 3: QA Reviewer (AI feedback)"):
+        st.info(stages.get("qa_review", {}).get("feedback", "No feedback available"))
+
+    st.header("3 · Your Email")
+    if campaign.get("channel") == "Email":
+        options = campaign.get("subject_options") or [campaign.get("subject", "")]
+        chosen = st.radio(
+            "Subject line — pick one of 3",
+            options,
+            index=options.index(campaign["subject"]) if campaign.get("subject") in options else 0,
+            key=f"subject_choice_{campaign.get('variant', 0)}_{len(campaign.get('versions', []))}",
+        )
+        if chosen != campaign.get("subject"):
+            campaign["subject"] = chosen
+            rerun_qa()
+        st.caption(f"Subject: {len(chosen)}/78 characters · "
+                   f"Preview text: {campaign.get('preview_text', '')}")
+        tab_desktop, tab_mobile = st.tabs(["Desktop preview", "Mobile preview"])
+        with tab_desktop:
+            email_preview(campaign, 720)
+        with tab_mobile:
+            email_preview(campaign, 360)
+        st.caption("Preview renders personalization tokens with sample values "
+                   "(Alex / Acme) and shows compliance placeholders as a "
+                   "recipient would see them.")
+    else:
+        st.text_area("SMS body", value=campaign.get("body", ""), height=120,
+                     disabled=True)
+        st.caption(f"{len(campaign.get('body', ''))}/160 characters")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        if st.button("🔁 Regenerate subject options"):
+            get_ai_service().regenerate_subjects(campaign)
+            rerun_qa()
+            st.rerun()
+    with col2:
+        if st.button("🔁 Regenerate body only"):
+            get_ai_service().regenerate_body(campaign)
+            rerun_qa()
+            st.rerun()
+
+
+def show_qa():
+    if not st.session_state.current_campaign:
+        return
+    st.header("4 · Automated QA Checks")
+    results = st.session_state.qa_results or []
+    ok = sum(r["status"] == SEVERITY_OK for r in results)
+    warn = sum(r["status"] == SEVERITY_WARNING for r in results)
+    err = sum(r["status"] == SEVERITY_ERROR for r in results)
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Passed", ok)
+    col2.metric("Warnings", warn)
+    col3.metric("Errors", err)
+    for result in results:
+        line = f"**{result['check_name']}**: {result['message']}"
+        if result["status"] == SEVERITY_OK:
+            st.success(f"[OK] {line}")
+        elif result["status"] == SEVERITY_WARNING:
+            st.warning(f"[WARN] {line}")
+        else:
+            st.error(f"[ERROR] {line}")
+
+
+def review_and_export():
+    campaign = st.session_state.current_campaign
+    if not campaign:
+        return
+    st.header("5 · Review, Approve & Export")
+
+    st.subheader("Edit before approval")
+    if campaign.get("channel") == "Email":
+        edited_subject = st.text_input("Subject line", value=campaign.get("subject") or "",
+                                       key="edit_subject")
+        edited_preview = st.text_input("Preview text",
+                                       value=campaign.get("preview_text", ""),
+                                       key="edit_preview")
+        campaign["subject"] = edited_subject
+        campaign["preview_text"] = edited_preview
+    edited_body = st.text_area("Message body", value=campaign.get("body", ""),
+                               height=260, key="edit_body")
+    if edited_body != campaign.get("body"):
+        campaign["body"] = edited_body
+        rerun_qa()
+
+    st.subheader("Reviewer comments")
+    for comment in campaign.get("comments", []):
+        st.write(f"- **{comment['author']}** ({comment['status']}): {comment['text']}")
+    with st.form("comment_form", clear_on_submit=True):
+        author = st.text_input("Your name", value="Reviewer")
+        text = st.text_input("Add a comment")
+        if st.form_submit_button("Add comment"):
+            if add_comment(campaign, author, text):
+                st.rerun()
+
+    with st.expander(f"Version history ({len(campaign.get('versions', []))})"):
+        for version in reversed(campaign.get("versions", [])):
+            st.write(f"**v{version['version']}** — {version['note']} "
+                     f"({version['created_at'][:19]})")
+            if version.get("subject"):
+                st.caption(f"Subject: {version['subject']}")
+
+    has_errors = any(r["status"] == SEVERITY_ERROR
+                     for r in (st.session_state.qa_results or []))
+    if has_errors:
+        st.warning("QA errors detected — fix them before approving.")
+    col1, col2, col3 = st.columns(3)
+    for col, label, status in [(col1, "✓ Approve & Save", "approved"),
+                               (col2, "📝 Save as Draft", "draft"),
+                               (col3, "✗ Reject", "rejected")]:
+        with col:
+            if st.button(label, type="primary" if status == "approved" else "secondary",
+                         disabled=has_errors and status == "approved"):
+                snapshot_version(campaign, f"Marked {status}")
+                campaign_id = get_storage().save_campaign(campaign, status=status)
+                st.success(f"Campaign {status} and saved. ID: {campaign_id}")
+
+    st.subheader("Export")
+    st.caption("HubSpot export is a draft payload for review/import only — "
+               "this app never sends email and never connects to HubSpot.")
+    channel = campaign.get("channel", "unknown")
+    col1, col2, col3, col4 = st.columns(4)
+    col1.download_button("📥 Campaign JSON", format_campaign_json_pretty(campaign),
+                         f"campaign_{channel}.json", "application/json")
+    col2.download_button("📄 Campaign Text", format_campaign_text(campaign),
+                         f"campaign_{channel}.txt", "text/plain")
+    if st.session_state.qa_results:
+        col3.download_button("📋 QA Report",
+                             format_qa_report(campaign, st.session_state.qa_results),
+                             f"qa_report_{channel}.txt", "text/plain")
+    col4.download_button("🧩 HubSpot Draft Payload (simulation)",
+                         format_hubspot_payload(campaign),
+                         f"hubspot_draft_{channel}.json", "application/json")
 
 
 def main():
-    """Main application entry point."""
-    
-    # Sidebar - Saved Campaigns
-    with st.sidebar:
-        st.header("📁 Saved Campaigns")
-        
-        storage = get_storage()
-        saved_campaigns = storage.load_all_campaigns()
-        
-        if saved_campaigns:
-            st.write(f"Total: {len(saved_campaigns)} campaigns")
-            
-            # Filter by status
-            status_filter = st.selectbox(
-                "Filter by status",
-                options=["All", "approved", "draft", "rejected"]
-            )
-            
-            # Apply filter
-            if status_filter != "All":
-                filtered_campaigns = [c for c in saved_campaigns if c.get("status") == status_filter]
-            else:
-                filtered_campaigns = saved_campaigns
-            
-            st.divider()
-            
-            # Display campaigns
-            for camp in filtered_campaigns[:10]:  # Show max 10
-                with st.expander(f"{camp.get('channel', 'Unknown')} - {camp.get('campaign_id', 'N/A')}"):
-                    st.write(f"**Status:** {camp.get('status', 'unknown')}")
-                    st.write(f"**Goal:** {camp.get('goal', 'N/A')}")
-                    st.write(f"**Created:** {camp.get('created_at', 'N/A')[:10]}")
-                    
-                    if st.button("Load Campaign", key=f"load_{camp.get('campaign_id')}"):
-                        st.session_state.current_campaign = camp
-                        # Re-run QA checks
-                        qa_engine = get_qa_engine()
-                        qa_results = qa_engine.run_qa_checks(camp)
-                        st.session_state.qa_results = qa_results
-                        st.rerun()
-        else:
-            st.info("No saved campaigns yet")
-    
-    # Header
+    sidebar()
     st.title("📧 AI Marketing Campaign Builder & QA")
-    st.markdown("""
-    Generate marketing campaigns with AI assistance and automated quality checks.
-    Supports Email and SMS channels with built-in validation.
-    """)
-    
-    # Check for API configuration
+    st.markdown(
+        "Turn a campaign brief into **one email** — 3 subject options, preview "
+        "text, body, and CTA — with brand-voice/compliance QA and human approval.")
     api_key = os.getenv("ANTHROPIC_API_KEY")
     if not api_key or api_key == "your_api_key_here":
-        st.warning("⚠ No API key configured. Running in demo mode with sample campaigns.")
         st.session_state.demo_mode = True
-    
-    # Display demo mode indicator
     if st.session_state.demo_mode:
-        st.info("ℹ Demo Mode: Using sample campaigns. Configure ANTHROPIC_API_KEY in .env for AI generation.")
-    
-    # Main campaign creation form
-    st.header("Create New Campaign")
-    
-    with st.form("campaign_form"):
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            channel = st.radio(
-                "Channel",
-                options=list(CHANNELS.keys()),
-                help="Select the marketing channel for this campaign"
-            )
-            
-            goal = st.text_input(
-                "Campaign Goal",
-                placeholder="e.g., Drive demo signups, Increase webinar attendance",
-                help="What is the primary objective of this campaign?"
-            )
-            
-            audience = st.text_area(
-                "Target Audience",
-                placeholder="e.g., Tech-savvy marketing managers, Small business owners",
-                help="Describe your target audience",
-                height=100
-            )
-        
-        with col2:
-            cta = st.text_input(
-                "Call-to-Action (CTA)",
-                placeholder="e.g., Book Demo, Register Now, Learn More",
-                help="The action you want recipients to take"
-            )
-            
-            destination_url = st.text_input(
-                "Destination URL",
-                placeholder="https://example.com/page?utm_source=email&utm_medium=newsletter&utm_campaign=launch",
-                help="Include UTM parameters for tracking (utm_source, utm_medium, utm_campaign)"
-            )
-            
-            custom_message = st.text_area(
-                "Additional Context (Optional)",
-                placeholder="Any specific messaging points or requirements...",
-                help="Provide additional context for the AI",
-                height=100
-            )
-        
-        submitted = st.form_submit_button("Generate Campaign", type="primary")
-        
-        if submitted:
-            # Validate required fields
-            if not all([channel, goal, audience, cta, destination_url]):
-                st.error("Please fill in all required fields: Goal, Audience, CTA, and Destination URL")
-            else:
-                # Store inputs in session state
-                st.session_state.campaign_inputs = {
-                    "channel": channel,
-                    "goal": goal,
-                    "audience": audience,
-                    "cta": cta,
-                    "destination_url": destination_url,
-                    "custom_message": custom_message
-                }
-                
-                # Generate campaign with AI
-                with st.spinner("Generating campaign through AI stages (Strategist → Content Creator → QA Reviewer)..."):
-                    ai_service = get_ai_service()
-                    campaign = ai_service.generate_campaign(
-                        channel=channel,
-                        goal=goal,
-                        audience=audience,
-                        cta=cta,
-                        destination_url=destination_url,
-                        custom_message=custom_message
-                    )
-                    st.session_state.current_campaign = campaign
-                
-                # Run automated QA checks (deterministic Python validation)
-                with st.spinner("Running automated QA checks..."):
-                    qa_engine = get_qa_engine()
-                    qa_results = qa_engine.run_qa_checks(campaign)
-                    st.session_state.qa_results = qa_results
-    
-    # Display generated campaign if available
-    if st.session_state.current_campaign:
-        campaign = st.session_state.current_campaign
-        
-        st.success("✓ Campaign generated successfully!")
-        
-        # Show demo mode warning if applicable
-        if campaign.get("demo_mode"):
-            st.warning("⚠ Demo mode: Using sample campaign. Configure API key for AI-generated content.")
-        
-        if campaign.get("error"):
-            st.error(f"API Error (using demo fallback): {campaign['error']}")
-        
-        # Display AI Stages
-        st.header("AI Generation Stages")
-        
-        with st.expander("Stage 1: Strategist", expanded=False):
-            strategy = campaign.get("ai_stages", {}).get("strategy", {})
-            st.write("**Strategy Overview:**")
-            st.write(strategy.get("full_strategy", "N/A"))
-        
-        with st.expander("Stage 2: Content Creator", expanded=True):
-            st.write("**Generated Campaign Content:**")
-            
-            if campaign["channel"] == "Email" and campaign.get("subject"):
-                st.markdown(f"**Subject Line:** {campaign['subject']}")
-                st.caption(f"Character count: {len(campaign['subject'])}/78")
-            
-            st.markdown("**Body:**")
-            st.text_area(
-                "Campaign Body",
-                value=campaign.get("body", ""),
-                height=200,
-                key="campaign_body_display",
-                disabled=True
-            )
-            
-            body_length = len(campaign.get("body", ""))
-            if campaign["channel"] == "SMS":
-                st.caption(f"Character count: {body_length}/160")
-            else:
-                st.caption(f"Character count: {body_length}")
-        
-        with st.expander("Stage 3: QA Reviewer (AI Feedback)", expanded=False):
-            qa_review = campaign.get("ai_stages", {}).get("qa_review", {})
-            st.write("**AI Reviewer Feedback:**")
-            st.info(qa_review.get("feedback", "No feedback available"))
-        
-        # Automated QA Checks (Deterministic Python)
-        st.header("Automated QA Checks")
-        
-        if st.session_state.qa_results:
-            qa_results = st.session_state.qa_results
-            
-            # Summary counts
-            ok_count = sum(1 for r in qa_results if r["status"] == SEVERITY_OK)
-            warn_count = sum(1 for r in qa_results if r["status"] == SEVERITY_WARNING)
-            error_count = sum(1 for r in qa_results if r["status"] == SEVERITY_ERROR)
-            
-            # Summary row
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                st.metric("Passed", ok_count, delta=None)
-            with col2:
-                st.metric("Warnings", warn_count, delta=None if warn_count == 0 else f"-{warn_count}")
-            with col3:
-                st.metric("Errors", error_count, delta=None if error_count == 0 else f"-{error_count}")
-            
-            st.divider()
-            
-            # Detailed results
-            for result in qa_results:
-                status = result["status"]
-                check_name = result["check_name"]
-                message = result["message"]
-                
-                # Visual indicator
-                if status == SEVERITY_OK:
-                    st.success(f"[OK] **{check_name}**: {message}")
-                elif status == SEVERITY_WARNING:
-                    st.warning(f"[WARN] **{check_name}**: {message}")
-                else:  # ERROR
-                    st.error(f"[ERROR] **{check_name}**: {message}")
-        else:
-            st.info("Generate a campaign to see automated QA results")
-        
-        # Review & Approval Section
-        st.divider()
-        st.header("Review & Approve Campaign")
-        
-        # Editable campaign content
-        st.subheader("Edit Campaign (Optional)")
-        
-        edited_subject = None
-        if campaign["channel"] == "Email" and campaign.get("subject"):
-            edited_subject = st.text_input(
-                "Subject Line",
-                value=campaign["subject"],
-                key="edit_subject"
-            )
-        
-        edited_body = st.text_area(
-            "Message Body",
-            value=campaign.get("body", ""),
-            height=200,
-            key="edit_body"
-        )
-        
-        # Update campaign with edits
-        if edited_subject and edited_subject != campaign.get("subject"):
-            campaign["subject"] = edited_subject
-        if edited_body != campaign.get("body"):
-            campaign["body"] = edited_body
-        
-        # QA Summary for approval decision
-        st.subheader("Decision")
-        if st.session_state.qa_results:
-            qa_results = st.session_state.qa_results
-            error_count = sum(1 for r in qa_results if r["status"] == SEVERITY_ERROR)
-            warn_count = sum(1 for r in qa_results if r["status"] == SEVERITY_WARNING)
-            
-            if error_count > 0:
-                st.warning(f"⚠ {error_count} error(s) detected. Review before approving.")
-            elif warn_count > 0:
-                st.info(f"ℹ {warn_count} warning(s). Consider addressing before approval.")
-            else:
-                st.success("✓ All QA checks passed!")
-        
-        # Approval buttons
-        col1, col2, col3, col4 = st.columns([1, 1, 1, 2])
-        
-        # Check for critical errors
-        has_errors = False
-        if st.session_state.qa_results:
-            has_errors = any(r["status"] == SEVERITY_ERROR for r in st.session_state.qa_results)
-        
-        with col1:
-            approve_button = st.button(
-                "✓ Approve & Save", 
-                type="primary",
-                disabled=has_errors,
-                help="Cannot approve campaigns with critical QA errors" if has_errors else "Mark campaign as approved and save"
-            )
-            if approve_button:
-                storage = get_storage()
-                campaign_id = storage.save_campaign(campaign, status="approved")
-                st.success(f"Campaign approved and saved! ID: {campaign_id}")
-                st.balloons()
-        
-        with col2:
-            if st.button("📝 Save as Draft", type="secondary"):
-                storage = get_storage()
-                campaign_id = storage.save_campaign(campaign, status="draft")
-                st.info(f"Campaign saved as draft. ID: {campaign_id}")
-        
-        with col3:
-            if st.button("✗ Reject", type="secondary"):
-                storage = get_storage()
-                campaign_id = storage.save_campaign(campaign, status="rejected")
-                st.warning(f"Campaign rejected and archived. ID: {campaign_id}")
-        
-        # Export & Download Section
-        st.divider()
-        st.subheader("Export Campaign")
-        
-        col1, col2, col3 = st.columns(3)
-        
-        with col1:
-            # Download as JSON
-            json_data = format_campaign_json_pretty(campaign)
-            st.download_button(
-                label="📥 Download JSON",
-                data=json_data,
-                file_name=f"campaign_{campaign.get('channel', 'unknown')}.json",
-                mime="application/json",
-                help="Download campaign data in JSON format"
-            )
-        
-        with col2:
-            # Download as formatted text
-            text_data = format_campaign_text(campaign)
-            st.download_button(
-                label="📄 Download Campaign Text",
-                data=text_data,
-                file_name=f"campaign_{campaign.get('channel', 'unknown')}.txt",
-                mime="text/plain",
-                help="Download campaign in human-readable format"
-            )
-        
-        with col3:
-            # Download QA report
-            if st.session_state.qa_results:
-                qa_report = format_qa_report(campaign, st.session_state.qa_results)
-                st.download_button(
-                    label="📋 Download QA Report",
-                    data=qa_report,
-                    file_name=f"qa_report_{campaign.get('channel', 'unknown')}.txt",
-                    mime="text/plain",
-                    help="Download QA check results"
-                )
-        
-        # Regenerate button
-        st.divider()
-        col1, col2 = st.columns([1, 3])
-        with col1:
-            if st.button("🔄 Regenerate Campaign", type="secondary"):
-                if st.session_state.campaign_inputs:
-                    with st.spinner("Regenerating..."):
-                        inputs = st.session_state.campaign_inputs
-                        ai_service = get_ai_service()
-                        campaign = ai_service.generate_campaign(**inputs)
-                        st.session_state.current_campaign = campaign
-                        
-                        # Re-run QA checks
-                        qa_engine = get_qa_engine()
-                        qa_results = qa_engine.run_qa_checks(campaign)
-                        st.session_state.qa_results = qa_results
-                        st.rerun()
+        st.info("Demo mode: no API key needed. Content is generated from your "
+                "brief below; add ANTHROPIC_API_KEY in .env for Claude generation.")
+    brief_form()
+    show_campaign()
+    show_qa()
+    review_and_export()
 
 
 if __name__ == "__main__":
