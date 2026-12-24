@@ -4,6 +4,9 @@ Export utilities for campaign and QA report formatting.
 
 from typing import Dict, List
 from datetime import datetime
+import json
+
+from utils.brief import hubspot_draft_payload
 
 
 def format_campaign_text(campaign: Dict) -> str:
@@ -33,6 +36,14 @@ def format_campaign_text(campaign: Dict) -> str:
     lines.append(f"Audience: {campaign.get('audience', 'N/A')}")
     lines.append(f"CTA: {campaign.get('cta', 'N/A')}")
     lines.append(f"Destination URL: {campaign.get('destination_url', 'N/A')}")
+    brief = campaign.get("brief") or {}
+    for label, key in [("Audience segment", "audience_segment"),
+                       ("Pain point", "pain_point"), ("Offer", "offer"),
+                       ("Proof point", "proof_point"), ("Tone", "tone"),
+                       ("Sender", "sender_name"), ("Send date", "send_date"),
+                       ("Exclusions", "exclusions")]:
+        if brief.get(key):
+            lines.append(f"{label}: {brief[key]}")
     
     if campaign.get("campaign_id"):
         lines.append(f"Campaign ID: {campaign['campaign_id']}")
@@ -48,8 +59,12 @@ def format_campaign_text(campaign: Dict) -> str:
     lines.append("-" * 60)
     
     if channel == "Email" and campaign.get("subject"):
-        lines.append(f"Subject Line:")
+        lines.append("Subject Line (selected):")
         lines.append(f"  {campaign['subject']}")
+        for i, option in enumerate(campaign.get("subject_options") or [], 1):
+            lines.append(f"  Option {i}: {option}")
+        if campaign.get("preview_text"):
+            lines.append(f"Preview Text: {campaign['preview_text']}")
         lines.append("")
     
     lines.append("Message Body:")
@@ -58,6 +73,16 @@ def format_campaign_text(campaign: Dict) -> str:
     for line in body.split("\n"):
         lines.append(f"  {line}")
     
+    if campaign.get("comments"):
+        lines.append("")
+        lines.append("REVIEW COMMENTS")
+        lines.append("-" * 60)
+        for c in campaign["comments"]:
+            lines.append(f"- [{c.get('status', 'open')}] {c.get('author', 'Reviewer')}: {c.get('text', '')}")
+    if campaign.get("versions"):
+        lines.append("")
+        lines.append(f"VERSIONS: {len(campaign['versions'])} snapshot(s); latest: "
+                     f"{campaign['versions'][-1].get('note', '')}")
     lines.append("")
     lines.append("=" * 60)
     lines.append(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -145,5 +170,9 @@ def format_campaign_json_pretty(campaign: Dict) -> str:
     Returns:
         JSON string with indentation
     """
-    import json
     return json.dumps(campaign, indent=2, ensure_ascii=False)
+
+
+def format_hubspot_payload(campaign: Dict) -> str:
+    """HubSpot-ready DRAFT payload as JSON. Simulation only -- never sent."""
+    return json.dumps(hubspot_draft_payload(campaign), indent=2, ensure_ascii=False)

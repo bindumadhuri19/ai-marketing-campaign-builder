@@ -38,7 +38,12 @@ STATUS_DRAFT = "draft"
 STATUS_APPROVED = "approved"
 STATUS_REJECTED = "rejected"
 
-# Demo mode sample campaigns
+# Tones offered in the campaign brief
+TONES = ["Warm and practical", "Professional and direct", "Friendly and conversational",
+         "Confident and concise", "Helpful and educational"]
+
+# Legacy fixed samples, kept only for backwards compatibility. Demo mode now
+# generates content from the entered brief (see utils/brief.py).
 DEMO_CAMPAIGNS = {
     "Email": {
         "subject": "Transform Your Marketing Operations with AI",
