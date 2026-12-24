@@ -36,9 +36,21 @@ st.set_page_config(page_title="AI Campaign Builder", page_icon="📧",
 st.markdown(
     """
     <style>
-      .stApp { background: #ffffff; color: #111111; }
-      section[data-testid="stSidebar"] { background: #fff0f5; }
-      h1, h2, h3, p, label, .stMarkdown { color: #111111 !important; }
+      .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+        background: #ffffff !important; color: #111111 !important; }
+      section[data-testid="stSidebar"] { background: #fff0f5 !important; }
+      section[data-testid="stSidebar"] * { color: #111111 !important; }
+      h1, h2, h3, p, label, .stMarkdown, span, div { color: #111111; }
+      input, textarea, select,
+      [data-baseweb="input"], [data-baseweb="textarea"],
+      [data-baseweb="select"] > div {
+        background: #ffffff !important; color: #111111 !important;
+        border: 1px solid #d8a7b8 !important; }
+      input::placeholder, textarea::placeholder { color: #555555 !important; }
+      [data-testid="stAlert"], [data-testid="stAlert"] * {
+        background: #fff0f5 !important; color: #111111 !important; }
+      [data-testid="stSidebar"] [data-testid="stAlert"] {
+        background: #ffffff !important; }
       .stButton > button[kind="primary"] {
         background: #f8bbd0; color: #111111; border: 1px solid #111111; }
       .email-preview {
