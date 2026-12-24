@@ -18,6 +18,7 @@ from utils.constants import (
     SEVERITY_WARNING,
     SEVERITY_ERROR
 )
+from utils.brief import COMPLIANCE_TOKENS, SPAMMY_WORDS, find_tokens, is_allowed_token
 
 
 class QAEngine:
@@ -68,7 +69,15 @@ class QAEngine:
         
         # Check 6: Link in Body
         results.append(self._check_link_in_body(destination_url, body))
-        
+
+        # Production checks (message quality, not list/data integrity)
+        if channel == "Email":
+            results.append(self._check_preview_text(campaign.get("preview_text", "")))
+            results.append(self._check_compliance_footer(body))
+        results.append(self._check_token_fallbacks(subject, body))
+        results.append(self._check_spammy_words(subject, body))
+        results.append(self._check_brand_voice(campaign, subject, body))
+
         return results
     
     def _check_cta_presence(self, cta: str, body: str) -> Dict:
@@ -166,7 +175,9 @@ class QAEngine:
     def _check_placeholders(self, subject: str, body: str) -> Dict:
         """Detect unreplaced placeholder text."""
         combined_text = f"{subject or ''} {body or ''}"
-        placeholders = detect_placeholders(combined_text)
+        # Intentional merge tokens (with fallback / compliance) are not errors.
+        placeholders = [p for p in detect_placeholders(combined_text)
+                        if not is_allowed_token(p)]
         
         if placeholders:
             return {
@@ -247,6 +258,68 @@ class QAEngine:
                 "message": "Destination URL not found in message body (may need to be added)",
                 "severity": SEVERITY_WARNING
             }
+
+    # -- production message checks ----------------------------------------
+    def _result(self, name, status, message):
+        return {"check_name": name, "status": status,
+                "message": message, "severity": status}
+
+    def _check_preview_text(self, preview):
+        if not preview:
+            return self._result("Preview Text", SEVERITY_WARNING,
+                                "No preview text set")
+        if len(preview) > 110:
+            return self._result("Preview Text", SEVERITY_WARNING,
+                                f"Preview text is long ({len(preview)}/110 characters)")
+        return self._result("Preview Text", SEVERITY_OK,
+                            f"Preview text set ({len(preview)}/110 characters)")
+
+    def _check_compliance_footer(self, body):
+        missing = [t for t in COMPLIANCE_TOKENS if t not in (body or "")]
+        if missing:
+            return self._result(
+                "Compliance Footer", SEVERITY_WARNING,
+                "Missing compliance placeholder(s): " + ", ".join(missing) +
+                " (filled by the sending platform in production)")
+        return self._result("Compliance Footer", SEVERITY_OK,
+                            "Unsubscribe and company-address placeholders present")
+
+    def _check_token_fallbacks(self, subject, body):
+        tokens = [t for t in find_tokens(f"{subject or ''} {body or ''}")
+                  if t["raw"] not in COMPLIANCE_TOKENS]
+        missing = [t["raw"] for t in tokens if not t["fallback"]]
+        if missing:
+            return self._result(
+                "Personalization Token Fallback", SEVERITY_ERROR,
+                "Token(s) without fallback: " + ", ".join(sorted(set(missing))) +
+                " — use {{first_name|there}} style")
+        if tokens:
+            return self._result("Personalization Token Fallback", SEVERITY_OK,
+                                f"{len(tokens)} token(s), all with fallbacks")
+        return self._result("Personalization Token Fallback", SEVERITY_OK,
+                            "No personalization tokens used")
+
+    def _check_spammy_words(self, subject, body):
+        text = f"{subject or ''} {body or ''}".lower()
+        found = [w for w in SPAMMY_WORDS if w in text]
+        if found:
+            return self._result("Spammy Words", SEVERITY_WARNING,
+                                "Review spam-trigger wording: " + ", ".join(found))
+        return self._result("Spammy Words", SEVERITY_OK,
+                            "No common spam-trigger wording found")
+
+    def _check_brand_voice(self, campaign, subject, body):
+        brief = campaign.get("brief") or {}
+        donts = [d.strip().lower() for d in
+                 str(brief.get("brand_dont", "")).replace(";", ",").split(",")
+                 if len(d.strip()) > 2]
+        text = f"{subject or ''} {body or ''}".lower()
+        found = [d for d in donts if d in text]
+        if found:
+            return self._result("Brand Voice Don'ts", SEVERITY_WARNING,
+                                "Brand-voice don't wording found: " + ", ".join(found))
+        return self._result("Brand Voice Don'ts", SEVERITY_OK,
+                            "No brand-voice don't wording found")
 
 
 # Singleton instance
