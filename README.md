@@ -1,5 +1,7 @@
 # AI Marketing Campaign Builder & QA System
 
+**Live demo:** https://ai-marketing-campaign-builder-zgqpxr26vzqcasmtacpcg.streamlit.app
+
 A portfolio project that turns a real campaign brief into **one email** —
 3 subject options, preview text, body, and CTA — with deterministic QA
 checks and human approval before anything is used.
